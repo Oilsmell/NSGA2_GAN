@@ -1,0 +1,377 @@
+import numpy as np
+from pymoo.core.problem import Problem
+from pymoo.algorithms.moo.nsga2 import NSGA2
+from pymoo.optimize import minimize
+from Functions import read_data
+from pod import Pod_multi
+from sklearn.metrics import confusion_matrix
+from sklearn.metrics import f1_score
+from pymoo.termination import get_termination
+import pickle
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.stats import norm
+import math
+import statistics
+import os
+import random
+from pymoo.core.problem import ElementwiseProblem
+from pymoo.algorithms.moo.nsga2 import RankAndCrowdingSurvival
+from pymoo.core.variable import Real, Integer
+from pymoo.core.mixed import MixedVariableSampling, MixedVariableMating, MixedVariableDuplicateElimination
+import tensorflow as tf
+import xlsxwriter
+workbook = xlsxwriter.Workbook('HMM.xlsx')
+worksheet = workbook.add_worksheet()
+##########################################################################################################
+def set_seed(seed=42):
+    os.environ['PYTHONHASHSEED'] = str(seed)         # Python hashing
+    random.seed(seed)                                # Python built-in random
+    np.random.seed(seed)                             # NumPy
+    tf.random.set_seed(seed)                         # TensorFlow seed
+
+    # Optional: Control parallelism for full reproducibility
+    tf.config.threading.set_inter_op_parallelism_threads(1)
+    tf.config.threading.set_intra_op_parallelism_threads(1)
+
+#set_seed(42)
+def reset_rng(seed=None):
+    if seed is None:
+        seed = np.random.randint(0, 1e9)
+
+    random.seed(seed)
+    np.random.seed(seed)
+    tf.random.set_seed(seed)
+
+    return seed
+##########################################################################################################
+from keras.layers import Activation,Dense,Flatten,Reshape,LeakyReLU
+from keras.layers import Conv1D,UpSampling1D 
+from keras.models import Sequential
+from keras.optimizers import Adam
+##########################################################################################################
+Data_H, Data_D = read_data()
+Data_train_1 = Data_H[0:1000]
+Data_H_test = Data_H[1000:1500]
+
+if 'Noisy_Data_D' not in globals():
+    with open("Noisy_Data_D.pkl", "rb") as f:
+        Noisy_Data_D = pickle.load(f)
+
+if 'Noisy_Data_H' not in globals():
+    with open("Noisy_Data_H.pkl", "rb") as f:
+        Noisy_Data_H = pickle.load(f)
+
+selected_H_keys = [f"H_{i}" for i in range(20, 21,4)]
+Data_train_2 = []
+for key in selected_H_keys:
+    Data_train_n = Noisy_Data_H[key][0:1000]
+    Data_train_2.append(Data_train_n)
+Data_train_2 = np.concatenate(Data_train_2, axis=0)
+Data_train = np.concatenate([Data_train_1,Data_train_2],axis=0)
+##########################################################################################################
+input_shape = (128,8)
+zdim = 100
+ 
+def build_gen(zdim,N1,kernel_size,alpha):
+  model = Sequential()
+  model.add(Dense(32*N1,input_dim=zdim))
+  model.add(Reshape((32,N1)))
+ 
+  # 64*64
+  model.add(Conv1D(N1,kernel_size=(kernel_size,),strides=1,padding='same'))
+  model.add(LeakyReLU(alpha=alpha))
+  model.add(UpSampling1D(size=2))
+ 
+  # 128*32
+  model.add(Conv1D(N1,kernel_size=(kernel_size,),strides=1,padding='same'))
+  model.add(LeakyReLU(alpha=alpha))
+  model.add(UpSampling1D(size=2))
+ 
+  # 128*8
+  model.add(Conv1D(8,kernel_size=(kernel_size,),strides=1,padding='same'))
+  model.add(Activation('tanh'))
+ 
+  return model
+
+def build_dis(input_shape,N2,kernel_size,stride,alpha):
+  model=Sequential()
+
+  # 64*16
+  model.add(Conv1D(8,kernel_size=(kernel_size,),strides=(stride,),input_shape=input_shape,padding='same'))
+  model.add(LeakyReLU(alpha=alpha))
+
+  # 32*32
+  model.add(Conv1D(N2,kernel_size=(kernel_size,),strides=(stride,),padding='same'))
+  model.add(LeakyReLU(alpha=alpha))
+
+  # 16*64
+  model.add(Conv1D(N2,kernel_size=(kernel_size,),strides=(stride,),padding='same'))
+  model.add(LeakyReLU(alpha=alpha))
+
+  model.add(Flatten())
+  model.add(Dense(1,activation='sigmoid'))
+  return model
+
+def build_gan(gen,dis):
+  model = Sequential()
+  model.add(gen)
+  model.add(dis)
+  return model
+
+##########################################################################################################
+pop = 8
+gen = 4
+k = 5
+##########################################################################################################
+class MultiObjectiveMixedVariableProblem(ElementwiseProblem):
+    def __init__(self, **kwargs):
+        # x0: N1, x1: N2, x2: kernel_size, x3: alpha,
+        # x4: stride, x5:LR-dis, x6: LR-gan, x7: iterations, x8: batch_size
+        vars = {
+            "x0": Integer(bounds=(1, 64)),
+            "x1": Integer(bounds=(1, 64)),
+            "x2": Integer(bounds=(2, 15)),
+            "x3": Real(bounds=(0, 1)),
+            "x4": Integer(bounds=(1, 5)),
+            "x5": Real(bounds=(0.0001, 0.001)),
+            "x6": Real(bounds=(0.0001, 0.001)),
+            "x7": Integer(bounds=(500, 6000)),
+            "x8": Integer(bounds=(64, 128)),
+        }
+        super().__init__(vars=vars, n_obj=6, n_constr=0, **kwargs)
+
+    def _evaluate(self, X, out, *args, **kwargs):
+        (N1, N2, kernel_size, alpha, stride, LR_dis, LR_gan, iterations, batch_size) = (
+            X["x0"], X["x1"], X["x2"], X["x3"], X["x4"], X["x5"], X["x6"], X["x7"], X["x8"])
+
+
+        # Define objectives that depend on both continuous and discrete variables
+
+        #dis_v = build_dis(input_shape,N2,kernel_size,stride,alpha)
+        #dis_v.compile(loss='binary_crossentropy',optimizer=Adam(learning_rate= LR_dis),metrics=['accuracy'])
+
+        #gen_v = build_gen(zdim,N1,kernel_size,alpha)
+        #dis_v.trainable=False
+
+        #gan_v = build_gan(gen_v,dis_v)
+        #gan_v.compile(loss='binary_crossentropy',optimizer=Adam(learning_rate= LR_gan))
+
+        losses=[]
+        accuracies=[]
+        iteration_checks=[]
+
+        def train(iterations,batch_size,interval):
+            real = np.ones((batch_size,1))
+            fake = np.zeros((batch_size,1))
+
+            for iteration in range(iterations):
+                ids = np.random.randint(0,Data_train.shape[0],batch_size)
+                real_data = Data_train[ids]
+
+                z = np.random.uniform(-1,1,(batch_size,100))
+                gen_data = gen_v.predict(z,verbose=0)
+
+            
+                #dis_v.compile(loss='binary_crossentropy',optimizer=Adam(learning_rate= LR_dis),metrics=['accuracy'])
+                dloss_real = dis_v.train_on_batch(real_data,real)
+                dloss_fake = dis_v.train_on_batch(gen_data, fake)
+
+                dloss,accuracy = 0.5 * np.add(dloss_real,dloss_fake)
+
+                if (iteration % 1 == 0):
+                    z = np.random.uniform(-1,1,(batch_size,100))
+                    #gan_v.compile(loss='binary_crossentropy',optimizer=Adam(learning_rate= LR_gan))
+                    gloss = gan_v.train_on_batch(z,real)
+
+                if (iteration+1) % interval == 0:
+                    losses.append((dloss,gloss))
+                    accuracies.append(100.0*accuracy)
+                    iteration_checks.append(iteration+1)
+
+                    print("%d [D loss: %f , acc: %.2f] [G loss: %f]" %
+                            (iteration+1,dloss,100.0*accuracy,gloss))
+                
+        Final_ACC=[]
+        Final_DR=[]
+        Final_FAR=[]
+        Prob_list=[]
+        POD_FAR_recall_List = []
+        Final_Precision=[]
+        Final_recall=[]
+        Final_f1=[]
+        Final_Recall_FAR_dis=[]
+
+        for j in range (k):
+            try:
+                seed = reset_rng() 
+
+                dis_v = build_dis(input_shape,N2,kernel_size,stride,alpha)
+                dis_v.compile(loss='binary_crossentropy',optimizer=Adam(learning_rate= LR_dis),metrics=['accuracy'])
+
+                gen_v = build_gen(zdim,N1,kernel_size,alpha)
+                dis_v.trainable=False
+
+                gan_v = build_gan(gen_v,dis_v)
+                gan_v.compile(loss='binary_crossentropy',optimizer=Adam(learning_rate= LR_gan))
+                
+                train(iterations,batch_size,1000)
+
+                mean_D_probs_H = []
+                Labels_H = []
+                DamageThresh_H = []
+                POD_FAR = []
+                for key in Noisy_Data_H:
+                    predicted_H_probs_H = dis_v.predict(Noisy_Data_H[key][1000:1500],verbose=0)
+                    predicted_D_probs_H = 1 - predicted_H_probs_H
+                    #DamageThresh_H_key = (np.mean(predicted_D_probs_H))
+                    DamageThresh_H_key = (np.mean(predicted_D_probs_H))+(2*(np.std(predicted_D_probs_H)))
+                    #Labels = (predicted_D_probs_H > DamageThresh_H).astype(int)
+                    #Labels_H.append(Labels)
+                    mean_H_prob_H = np.mean(predicted_H_probs_H)
+                    mean_D_prob_H = 1- mean_H_prob_H
+                    mean_D_probs_H.append(mean_D_prob_H)
+                    DamageThresh_H.append(DamageThresh_H_key)
+
+                DamageThresh_H = np.array(DamageThresh_H)
+                DamageThresh = np.mean(DamageThresh_H)
+                mean_D_probs_H = np.array(mean_D_probs_H)
+                #Predicted_Labels_H_array = np.concatenate(Labels_H, axis=0)
+
+                for key in Noisy_Data_H:
+                    predicted_H_probs_H = dis_v.predict(Noisy_Data_H[key][1000:1500],verbose=0)
+                    predicted_D_probs_H = 1 - predicted_H_probs_H
+                    Labels = (predicted_D_probs_H > DamageThresh).astype(int)
+                    FAR_key = np.mean(Labels)
+                    Labels_H.append(Labels)
+                    POD_FAR.append(FAR_key)
+
+                Predicted_Labels_H_array = np.concatenate(Labels_H, axis=0)
+                POD_FAR = np.array(POD_FAR)
+
+                for loc in range(1,4,1):
+                    mean_D_probs_D = []
+                    Labels_D = []
+                    POD_recall = []
+                    selected_D_keys = [
+                        f"D1_{j}_{loc}_{i}" 
+                        for j in range(4,49,4)      
+                        for i in range(0,49,4)]
+                    for key in selected_D_keys:
+                        predicted_H_probs_Dn = dis_v.predict(Noisy_Data_D[key][0:500],verbose=0)
+                        predicted_D_probs_Dn = 1 - predicted_H_probs_Dn
+                        Labels_Dn = (predicted_D_probs_Dn > DamageThresh).astype(int)
+                        recall_key = np.mean(Labels_Dn)
+                        Labels_D.append(Labels_Dn)
+                        mean_H_prob_Dn = np.mean(predicted_H_probs_Dn)
+                        mean_D_prob_Dn = 1- mean_H_prob_Dn
+                        mean_D_probs_D.append(mean_D_prob_Dn)
+                        POD_recall.append(recall_key)
+
+                    mean_D_probs_D = np.array(mean_D_probs_D)
+                    POD_recall = np.array(POD_recall)
+                    Predicted_Labels_D_array = np.concatenate(Labels_D, axis=0)
+
+                    mean_D_probs_D = np.split(mean_D_probs_D, 12)
+                    POD_recall = np.split(POD_recall, 12)
+    
+                    Predicted_Labels = np.concatenate((Predicted_Labels_H_array, Predicted_Labels_D_array), axis=0)
+                    Predicted_D_probs = [mean_D_probs_H]+mean_D_probs_D
+                    Predicted_D_probs = np.column_stack(Predicted_D_probs)
+                    Prob_list.append((loc,Predicted_D_probs))
+
+                    FAR_Recall = [POD_FAR]+POD_recall
+                    FAR_Recall = np.column_stack(FAR_Recall)
+                    POD_FAR_recall_List.append((loc,FAR_Recall))
+
+                    zeros = np.zeros((6500, 1))
+                    ones = np.ones((78000, 1))
+                    Labels = np.concatenate((zeros, ones), axis=0)
+
+                    cm = confusion_matrix(Labels, Predicted_Labels,labels=[0,1]).ravel()
+                    TP = cm[3]
+                    FP = cm[1]
+                    FN = cm[2]
+                    TN = cm[0]
+                    ACC = (TP+TN)/(TP+TN+FP+FN)
+                    DR = (TP)/(TP+FN)
+                    FAR = (FP)/(TN+FP)
+                    Precision = (TP) / (TP + FP)
+                    Recall = TP / (TP + FN)
+                    f1 = f1_score(Labels, Predicted_Labels,pos_label=1)
+                    Recall_FAR_dis = Recall-FAR
+
+                    Final_ACC.append((loc, ACC))
+                    Final_DR.append((loc, DR))
+                    Final_FAR.append((loc, FAR))
+                    Final_Precision.append((loc, Precision))
+                    Final_recall.append((loc , Recall))
+                    Final_f1.append((loc, f1))
+                    Final_Recall_FAR_dis.append((loc, Recall_FAR_dis))
+
+            except Exception as e:
+                    print(f"Error encountered: {e}. Restarting the current iteration...")
+                    continue
+
+        Final_Recall_loc1 = [Recall for (loc, Recall) in Final_recall if loc == 1]
+        Final_Recall_loc2 = [Recall for (loc, Recall) in Final_recall if loc == 2]    
+        Final_Recall_loc3 = [Recall for (loc, Recall) in Final_recall if loc == 3]    
+
+        average_recall_loc1 = sum(Final_Recall_loc1) / len(Final_Recall_loc1)
+        average_recall_loc2 = sum(Final_Recall_loc2) / len(Final_Recall_loc2)
+        average_recall_loc3 = sum(Final_Recall_loc3) / len(Final_Recall_loc3)
+
+        Final_FAR_loc1 = [FAR for (loc, FAR) in Final_FAR if loc == 1]
+        Final_FAR_loc2 = [FAR for (loc, FAR) in Final_FAR if loc == 2]    
+        Final_FAR_loc3 = [FAR for (loc, FAR) in Final_FAR if loc == 3]    
+
+        average_FAR_loc1 = sum(Final_FAR_loc1) / len(Final_FAR_loc1)
+        average_FAR_loc2 = sum(Final_FAR_loc2) / len(Final_FAR_loc2)
+        average_FAR_loc3 = sum(Final_FAR_loc3) / len(Final_FAR_loc3)
+
+        ###########################################################################################
+        
+        OF_1 = 1-average_recall_loc1
+        OF_2 = 1-average_recall_loc2
+        OF_3 = 1-average_recall_loc3
+        OF_4 = average_FAR_loc1
+        OF_5 = average_FAR_loc2
+        OF_6 = average_FAR_loc3
+
+        print(X)    
+        out["F"] = np.column_stack([OF_1,OF_2,OF_3,OF_4,OF_5,OF_6])
+
+########################################################################################################
+
+problem = MultiObjectiveMixedVariableProblem()
+algorithm = NSGA2(pop_size = pop,
+                  sampling = MixedVariableSampling(),
+                  mating = MixedVariableMating(eliminate_duplicates=MixedVariableDuplicateElimination()),
+                  eliminate_duplicates=MixedVariableDuplicateElimination())
+
+termination = get_termination("n_gen", gen)
+
+# clamp the progress safely
+termination.progress = max(0.0, getattr(termination, "progress", 0.0))
+
+result = minimize(problem,
+                 algorithm,
+                 termination,
+                 seed=1,
+                 verbose=True)
+
+pareto_front = result.F
+optimal_hyperparameter = result.X
+
+rows = [ [d[f'x{i}'] for i in range(9)] for d in optimal_hyperparameter ]
+optimal_hyperparameter_array = np.array(rows)
+
+for i in range(pareto_front.shape[1]):
+    worksheet.write_column(0, i, pareto_front[:,i])
+
+for i in range(optimal_hyperparameter_array.shape[1]):
+    worksheet.write_column(pop+5, i, optimal_hyperparameter_array[:,i])
+
+workbook.close()
+
+
